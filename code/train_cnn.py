@@ -25,6 +25,7 @@ except ImportError:
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 import torch.optim as optim
 from torch.utils.data import Dataset, DataLoader
 from torchvision import transforms
@@ -40,10 +41,11 @@ SAVE_DIR     = "./output"
 os.makedirs(SAVE_DIR, exist_ok=True)
 
 BATCH_SIZE   = 64
-EPOCHS       = 80
+EPOCHS       = 100
 LR           = 1e-3
 IMG_SIZE     = 64
 NUM_CLASSES  = 62
+WEIGHT_DECAY = 5e-4
 DEVICE       = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 print(f"[Info] Using device: {DEVICE}")
 
@@ -116,77 +118,125 @@ class HandwrittenDataset(Dataset):
 # ─────────────────────────────────────────────
 train_transform = transforms.Compose([
     transforms.Resize((IMG_SIZE, IMG_SIZE)),
-    transforms.RandomRotation(10),
-    transforms.RandomAffine(degrees=0, translate=(0.1, 0.1)),
-    transforms.RandomAffine(degrees=0, shear=10),
-    transforms.ColorJitter(brightness=0.2, contrast=0.2),
+
+    # 几何变换（增强）
+    transforms.RandomRotation(15),
+    transforms.RandomAffine(
+        degrees=0,
+        translate=(0.15, 0.15),
+        shear=15,
+        scale=(0.85, 1.15)
+    ),
+
+    # 透视变换
+    transforms.RandomPerspective(distortion_scale=0.2, p=0.3),
+
+    # 标准化
     transforms.ToTensor(),
-    transforms.Normalize(mean=[0.5]*3, std=[0.5]*3),
+    transforms.Normalize(mean=[0.485, 0.456, 0.406],
+                        std=[0.229, 0.224, 0.225]),
+
+    # 随机擦除
+    transforms.RandomErasing(p=0.3, scale=(0.02, 0.1)),
 ])
 
 val_transform = transforms.Compose([
     transforms.Resize((IMG_SIZE, IMG_SIZE)),
     transforms.ToTensor(),
-    transforms.Normalize(mean=[0.5]*3, std=[0.5]*3),
+    transforms.Normalize(mean=[0.485, 0.456, 0.406],
+                        std=[0.229, 0.224, 0.225]),
 ])
 
 
 # ─────────────────────────────────────────────
-# 5. CNN 模型定义
+# 5. ResNet 模型定义
 # ─────────────────────────────────────────────
-class CNN(nn.Module):
-    """
-    三层卷积块 + 两层全连接，使用 BatchNorm 和 Dropout 防止过拟合
-    输入: 3×64×64
-    输出: NUM_CLASSES logits（配合 CrossEntropyLoss）
-    """
-    def __init__(self, num_classes=NUM_CLASSES):
-        super(CNN, self).__init__()
 
-        self.features = nn.Sequential(
-            # Block 1: 64→32
-            nn.Conv2d(3, 32, kernel_size=3, padding=1),
-            nn.BatchNorm2d(32),
-            nn.ReLU(inplace=True),
-            nn.Conv2d(32, 32, kernel_size=3, padding=1),
-            nn.BatchNorm2d(32),
-            nn.ReLU(inplace=True),
-            nn.MaxPool2d(2, 2),          # 32×32
-            nn.Dropout2d(0.1),
+class PreActBasicBlock(nn.Module):
+    """Pre-activation BasicBlock with dropout"""
+    expansion = 1
 
-            # Block 2: 32→16
-            nn.Conv2d(32, 64, kernel_size=3, padding=1),
-            nn.BatchNorm2d(64),
-            nn.ReLU(inplace=True),
-            nn.Conv2d(64, 64, kernel_size=3, padding=1),
-            nn.BatchNorm2d(64),
-            nn.ReLU(inplace=True),
-            nn.MaxPool2d(2, 2),          # 16×16
-            nn.Dropout2d(0.2),
+    def __init__(self, in_channels, out_channels, stride=1, dropout=0.1):
+        super().__init__()
+        # 主路径：BN -> ReLU -> Conv -> BN -> ReLU -> Conv
+        self.bn1 = nn.BatchNorm2d(in_channels)
+        self.conv1 = nn.Conv2d(in_channels, out_channels, 3, stride, 1, bias=False)
+        self.bn2 = nn.BatchNorm2d(out_channels)
+        self.dropout = nn.Dropout2d(dropout)
+        self.conv2 = nn.Conv2d(out_channels, out_channels, 3, 1, 1, bias=False)
 
-            # Block 3: 16→8
-            nn.Conv2d(64, 128, kernel_size=3, padding=1),
-            nn.BatchNorm2d(128),
-            nn.ReLU(inplace=True),
-            nn.Conv2d(128, 128, kernel_size=3, padding=1),
-            nn.BatchNorm2d(128),
-            nn.ReLU(inplace=True),
-            nn.MaxPool2d(2, 2),          # 8×8
-            nn.Dropout2d(0.3),
-        )
-
-        self.classifier = nn.Sequential(
-            nn.Flatten(),
-            nn.Linear(128 * 8 * 8, 512),
-            nn.ReLU(inplace=True),
-            nn.Dropout(0.5),
-            nn.Linear(512, num_classes),  # logits，不加 softmax
-        )
+        # 残差连接（处理维度不匹配）
+        self.shortcut = nn.Sequential()
+        if stride != 1 or in_channels != out_channels:
+            self.shortcut = nn.Conv2d(in_channels, out_channels, 1, stride, bias=False)
 
     def forward(self, x):
-        x = self.features(x)
-        x = self.classifier(x)
+        identity = x
+        out = F.relu(self.bn1(x))
+        out = self.conv1(out)
+        out = F.relu(self.bn2(out))
+        out = self.dropout(out)
+        out = self.conv2(out)
+        out += self.shortcut(identity)
+        return out
+
+
+class ResNet(nn.Module):
+    """ResNet for handwritten character recognition (62 classes)"""
+
+    def __init__(self, block, layers, num_classes=62, dropout=0.1):
+        super().__init__()
+        self.in_channels = 64
+
+        # 初始卷积层：64x64 -> 16x16
+        self.conv1 = nn.Sequential(
+            nn.Conv2d(3, 64, 7, 2, 3, bias=False),
+            nn.BatchNorm2d(64),
+            nn.ReLU(inplace=True),
+            nn.MaxPool2d(3, 2, 1)
+        )
+
+        # 残差阶段：16x16 -> 8x8 -> 4x4 -> 2x2
+        self.stage1 = self._make_stage(block, 64, layers[0], 1, dropout)
+        self.stage2 = self._make_stage(block, 128, layers[1], 2, dropout)
+        self.stage3 = self._make_stage(block, 256, layers[2], 2, dropout)
+        self.stage4 = self._make_stage(block, 512, layers[3], 2, dropout)
+
+        # 分类层
+        self.avgpool = nn.AdaptiveAvgPool2d((1, 1))
+        self.fc = nn.Linear(512 * block.expansion, num_classes)
+
+        # 权重初始化
+        for m in self.modules():
+            if isinstance(m, nn.Conv2d):
+                nn.init.kaiming_normal_(m.weight, mode='fan_out', nonlinearity='relu')
+            elif isinstance(m, nn.BatchNorm2d):
+                nn.init.constant_(m.weight, 1)
+                nn.init.constant_(m.bias, 0)
+
+    def _make_stage(self, block, out_channels, num_blocks, stride, dropout):
+        layers = []
+        layers.append(block(self.in_channels, out_channels, stride, dropout))
+        self.in_channels = out_channels * block.expansion
+        for _ in range(1, num_blocks):
+            layers.append(block(self.in_channels, out_channels, 1, dropout))
+        return nn.Sequential(*layers)
+
+    def forward(self, x):
+        x = self.conv1(x)
+        x = self.stage1(x)
+        x = self.stage2(x)
+        x = self.stage3(x)
+        x = self.stage4(x)
+        x = self.avgpool(x)
+        x = torch.flatten(x, 1)
+        x = self.fc(x)
         return x
+
+
+def resnet26(num_classes=62, dropout=0.1):
+    """ResNet-26: [2, 3, 3, 4] blocks, suitable for small datasets"""
+    return ResNet(PreActBasicBlock, [2, 3, 3, 4], num_classes, dropout)
 
 
 # ─────────────────────────────────────────────
@@ -237,7 +287,7 @@ def train(model, train_loader, val_loader, criterion, optimizer, scheduler, epoc
     for epoch in range(1, epochs + 1):
         tr_loss, tr_acc = train_one_epoch(model, train_loader, criterion, optimizer)
         va_loss, va_acc = evaluate(model, val_loader, criterion)
-        scheduler.step(va_loss)
+        scheduler.step()  # 余弦退火调度器，无需传递 loss
 
         history["train_loss"].append(tr_loss)
         history["val_loss"].append(va_loss)
@@ -397,11 +447,11 @@ def main():
     test_loader  = DataLoader(test_ds,  batch_size=BATCH_SIZE, shuffle=False, num_workers=2, pin_memory=False)
 
     # ── 模型 / 损失 / 优化器 ──────────────────
-    model     = CNN(num_classes=NUM_CLASSES).to(DEVICE)
-    criterion = nn.CrossEntropyLoss()                    # 多分类标准损失
-    optimizer = optim.Adam(model.parameters(), lr=LR, weight_decay=1e-4)
-    scheduler = optim.lr_scheduler.ReduceLROnPlateau(    # 验证 loss 停滞时自动降 LR
-        optimizer, mode="min", factor=0.5, patience=5
+    model     = resnet26(num_classes=NUM_CLASSES, dropout=0.15).to(DEVICE)
+    criterion = nn.CrossEntropyLoss(label_smoothing=0.1)  # 添加 Label Smoothing
+    optimizer = optim.AdamW(model.parameters(), lr=LR, weight_decay=WEIGHT_DECAY)
+    scheduler = optim.lr_scheduler.CosineAnnealingLR(     # 余弦退火调度器
+        optimizer, T_max=EPOCHS, eta_min=1e-6
     )
 
     # 打印模型参数量
