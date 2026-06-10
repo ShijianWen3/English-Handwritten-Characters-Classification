@@ -28,7 +28,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 import torch.optim as optim
 from torch.utils.data import Dataset, DataLoader
-from torchvision import transforms
+from torchvision import transforms, models
 from sklearn.metrics import confusion_matrix, classification_report
 
 NumWorkers = os.cpu_count() // 2  # 比如 8核 → 4
@@ -104,7 +104,7 @@ class HandwrittenDataset(Dataset):
 
     def __getitem__(self, idx):
         img_path = os.path.join(self.data_path, self.df.iloc[idx]["image"])
-        image    = Image.open(img_path).convert("RGB")
+        image    = Image.open(img_path).convert("L")  # 灰度图
         label    = self.df.iloc[idx]["label"]
         label_id = self.label_to_idx[label]
 
@@ -131,10 +131,9 @@ train_transform = transforms.Compose([
     # 透视变换
     transforms.RandomPerspective(distortion_scale=0.2, p=0.3),
 
-    # 标准化
+    # 标准化（灰度图）
     transforms.ToTensor(),
-    transforms.Normalize(mean=[0.485, 0.456, 0.406],
-                        std=[0.229, 0.224, 0.225]),
+    transforms.Normalize(mean=[0.5], std=[0.5]),
 
     # 随机擦除
     transforms.RandomErasing(p=0.3, scale=(0.02, 0.1)),
@@ -143,120 +142,227 @@ train_transform = transforms.Compose([
 val_transform = transforms.Compose([
     transforms.Resize((IMG_SIZE, IMG_SIZE)),
     transforms.ToTensor(),
-    transforms.Normalize(mean=[0.485, 0.456, 0.406],
-                        std=[0.229, 0.224, 0.225]),
+    transforms.Normalize(mean=[0.5], std=[0.5]),  # 灰度图
 ])
 
 
 # ─────────────────────────────────────────────
-# 5. ResNet 模型定义
+# 5. ResNet 模型定义（使用 torchvision ResNet18）
 # ─────────────────────────────────────────────
 
-class PreActBasicBlock(nn.Module):
-    """Pre-activation BasicBlock with dropout"""
-    expansion = 1
+def build_resnet18(num_classes=62, pretrained=True):
+    """构建适用于灰度图的 ResNet18"""
+    weights = models.ResNet18_Weights.IMAGENET1K_V1 if pretrained else None
+    model = models.resnet18(weights=weights)
 
-    def __init__(self, in_channels, out_channels, stride=1, dropout=0.1):
-        super().__init__()
-        # 主路径：BN -> ReLU -> Conv -> BN -> ReLU -> Conv
-        self.bn1 = nn.BatchNorm2d(in_channels)
-        self.conv1 = nn.Conv2d(in_channels, out_channels, 3, stride, 1, bias=False)
-        self.bn2 = nn.BatchNorm2d(out_channels)
-        self.dropout = nn.Dropout2d(dropout)
-        self.conv2 = nn.Conv2d(out_channels, out_channels, 3, 1, 1, bias=False)
+    # 修改第一层卷积：3通道 -> 1通道（灰度图）
+    # 将原3通道权重平均合并为1通道
+    if pretrained:
+        old_conv = model.conv1
+        model.conv1 = nn.Conv2d(1, 64, kernel_size=7, stride=2, padding=3, bias=False)
+        with torch.no_grad():
+            model.conv1.weight.data = old_conv.weight.data.mean(dim=1, keepdim=True)
+    else:
+        model.conv1 = nn.Conv2d(1, 64, kernel_size=7, stride=2, padding=3, bias=False)
 
-        # 残差连接（处理维度不匹配）
-        self.shortcut = nn.Sequential()
-        if stride != 1 or in_channels != out_channels:
-            self.shortcut = nn.Conv2d(in_channels, out_channels, 1, stride, bias=False)
+    # 修改最后的全连接层：1000 -> 62
+    model.fc = nn.Linear(model.fc.in_features, num_classes)
 
-    def forward(self, x):
-        identity = x
-        out = F.relu(self.bn1(x))
-        out = self.conv1(out)
-        out = F.relu(self.bn2(out))
-        out = self.dropout(out)
-        out = self.conv2(out)
-        out += self.shortcut(identity)
-        return out
+    return model
 
 
-class ResNet(nn.Module):
-    """ResNet for handwritten character recognition (62 classes)"""
+# ─────────────────────────────────────────────
+# 5.1 MixUp 数据增强
+# ─────────────────────────────────────────────
 
-    def __init__(self, block, layers, num_classes=62, dropout=0.1):
-        super().__init__()
-        self.in_channels = 64
+def mixup_data(x, y, alpha=0.2, device='cuda'):
+    """MixUp 数据增强：混合两个样本"""
+    if alpha > 0:
+        lam = np.random.beta(alpha, alpha)
+    else:
+        lam = 1.0
 
-        # 初始卷积层：64x64 -> 16x16
-        self.conv1 = nn.Sequential(
-            nn.Conv2d(3, 64, 7, 2, 3, bias=False),
-            nn.BatchNorm2d(64),
-            nn.ReLU(inplace=True),
-            nn.MaxPool2d(3, 2, 1)
-        )
+    batch_size = x.size(0)
+    index = torch.randperm(batch_size).to(device)
 
-        # 残差阶段：16x16 -> 8x8 -> 4x4 -> 2x2
-        self.stage1 = self._make_stage(block, 64, layers[0], 1, dropout)
-        self.stage2 = self._make_stage(block, 128, layers[1], 2, dropout)
-        self.stage3 = self._make_stage(block, 256, layers[2], 2, dropout)
-        self.stage4 = self._make_stage(block, 512, layers[3], 2, dropout)
-
-        # 分类层
-        self.avgpool = nn.AdaptiveAvgPool2d((1, 1))
-        self.fc = nn.Linear(512 * block.expansion, num_classes)
-
-        # 权重初始化
-        for m in self.modules():
-            if isinstance(m, nn.Conv2d):
-                nn.init.kaiming_normal_(m.weight, mode='fan_out', nonlinearity='relu')
-            elif isinstance(m, nn.BatchNorm2d):
-                nn.init.constant_(m.weight, 1)
-                nn.init.constant_(m.bias, 0)
-
-    def _make_stage(self, block, out_channels, num_blocks, stride, dropout):
-        layers = []
-        layers.append(block(self.in_channels, out_channels, stride, dropout))
-        self.in_channels = out_channels * block.expansion
-        for _ in range(1, num_blocks):
-            layers.append(block(self.in_channels, out_channels, 1, dropout))
-        return nn.Sequential(*layers)
-
-    def forward(self, x):
-        x = self.conv1(x)
-        x = self.stage1(x)
-        x = self.stage2(x)
-        x = self.stage3(x)
-        x = self.stage4(x)
-        x = self.avgpool(x)
-        x = torch.flatten(x, 1)
-        x = self.fc(x)
-        return x
+    mixed_x = lam * x + (1 - lam) * x[index]
+    y_a, y_b = y, y[index]
+    return mixed_x, y_a, y_b, lam
 
 
-def resnet26(num_classes=62, dropout=0.1):
-    """ResNet-26: [2, 3, 3, 4] blocks, suitable for small datasets"""
-    return ResNet(PreActBasicBlock, [2, 3, 3, 4], num_classes, dropout)
+def mixup_criterion(criterion, pred, y_a, y_b, lam):
+    """MixUp 损失函数"""
+    return lam * criterion(pred, y_a) + (1 - lam) * criterion(pred, y_b)
+
+
+# ─────────────────────────────────────────────
+# 5.2 EarlyStopping
+# ─────────────────────────────────────────────
+
+class EarlyStopping:
+    """早停机制：验证损失连续 patience 个 epoch 未改善则停止"""
+
+    def __init__(self, patience=15, min_delta=0.0, mode='min'):
+        self.patience = patience
+        self.min_delta = min_delta
+        self.mode = mode
+        self.counter = 0
+        self.best_score = None
+        self.early_stop = False
+
+    def __call__(self, score):
+        if self.best_score is None:
+            self.best_score = score
+            return False
+
+        if self.mode == 'min':
+            improved = score < self.best_score - self.min_delta
+        else:  # mode == 'max'
+            improved = score > self.best_score + self.min_delta
+
+        if improved:
+            self.best_score = score
+            self.counter = 0
+        else:
+            self.counter += 1
+            if self.counter >= self.patience:
+                self.early_stop = True
+                return True
+        return False
+
+
+# ─────────────────────────────────────────────
+# 5.3 TTA (Test Time Augmentation)
+# ─────────────────────────────────────────────
+
+class TTATransform:
+    """TTA 变换：生成多个增强版本用于测试"""
+
+    def __init__(self, base_transform, tta_transforms=None):
+        self.base_transform = base_transform
+        self.tta_transforms = tta_transforms or []
+
+    def __call__(self, img):
+        images = [self.base_transform(img)]
+        for t in self.tta_transforms:
+            images.append(t(img))
+        return torch.stack(images)
+
+
+def tta_predict(model, dataset, device, n_augmentations=5):
+    """TTA 预测：对每个样本进行多次增强预测并平均"""
+    model.eval()
+
+    # TTA 变换
+    tta_transforms = [
+        transforms.Compose([
+            transforms.RandomHorizontalFlip(p=1.0),
+            transforms.Resize((IMG_SIZE, IMG_SIZE)),
+            transforms.ToTensor(),
+            transforms.Normalize(mean=[0.5], std=[0.5]),
+        ]),
+        transforms.Compose([
+            transforms.RandomVerticalFlip(p=1.0),
+            transforms.Resize((IMG_SIZE, IMG_SIZE)),
+            transforms.ToTensor(),
+            transforms.Normalize(mean=[0.5], std=[0.5]),
+        ]),
+        transforms.Compose([
+            transforms.RandomRotation(10),
+            transforms.Resize((IMG_SIZE, IMG_SIZE)),
+            transforms.ToTensor(),
+            transforms.Normalize(mean=[0.5], std=[0.5]),
+        ]),
+        transforms.Compose([
+            transforms.RandomAffine(degrees=0, translate=(0.1, 0.1)),
+            transforms.Resize((IMG_SIZE, IMG_SIZE)),
+            transforms.ToTensor(),
+            transforms.Normalize(mean=[0.5], std=[0.5]),
+        ]),
+    ]
+
+    all_preds = []
+    all_labels = []
+
+    with torch.no_grad():
+        for idx in range(len(dataset)):
+            img, label = dataset[idx]
+            img_pil = Image.fromarray((img.squeeze().numpy() * 127.5 + 127.5).astype(np.uint8), mode='L')
+
+            # 原始图像预测
+            imgs = [img.unsqueeze(0).to(device)]
+
+            # TTA 增强预测
+            for t in tta_transforms[:n_augmentations - 1]:
+                aug_img = t(img_pil).unsqueeze(0).to(device)
+                imgs.append(aug_img)
+
+            # 对所有增强版本预测并平均
+            outputs = []
+            for aug_img in imgs:
+                out = model(aug_img)
+                outputs.append(F.softmax(out, dim=1))
+
+            avg_output = torch.stack(outputs).mean(dim=0)
+            pred = avg_output.argmax(dim=1).item()
+
+            all_preds.append(pred)
+            all_labels.append(label)
+
+    return np.array(all_labels), np.array(all_preds)
 
 
 # ─────────────────────────────────────────────
 # 6. 训练与验证
 # ─────────────────────────────────────────────
-def train_one_epoch(model, loader, criterion, optimizer):
+def train_one_epoch(model, loader, criterion, optimizer, scheduler=None, scaler=None, mixup_alpha=0.2):
+    """训练一个 epoch，支持 MixUp、AMP 和 OneCycleLR"""
     model.train()
     total_loss, correct, total = 0.0, 0, 0
+
     for images, labels in loader:
         images, labels = images.to(DEVICE), labels.to(DEVICE)
+
+        # MixUp 数据增强（50% 概率应用）
+        use_mixup = np.random.random() < 0.5 and mixup_alpha > 0
+        if use_mixup:
+            images, labels_a, labels_b, lam = mixup_data(images, labels, mixup_alpha, DEVICE)
+
         optimizer.zero_grad()
-        outputs = model(images)
-        loss = criterion(outputs, labels)
-        loss.backward()
-        optimizer.step()
+
+        # 使用 AMP 自动混合精度
+        if scaler is not None:
+            with torch.cuda.amp.autocast():
+                outputs = model(images)
+                if use_mixup:
+                    loss = mixup_criterion(criterion, outputs, labels_a, labels_b, lam)
+                else:
+                    loss = criterion(outputs, labels)
+
+            scaler.scale(loss).backward()
+            scaler.step(optimizer)
+            scaler.update()
+        else:
+            outputs = model(images)
+            if use_mixup:
+                loss = mixup_criterion(criterion, outputs, labels_a, labels_b, lam)
+            else:
+                loss = criterion(outputs, labels)
+            loss.backward()
+            optimizer.step()
+
+        # OneCycleLR: 每个 batch 后更新学习率
+        if scheduler is not None:
+            scheduler.step()
 
         total_loss += loss.item()
-        _, pred = torch.max(outputs, 1)
-        correct += (pred == labels).sum().item()
-        total   += labels.size(0)
+
+        # 准确率计算（仅使用原始标签）
+        if use_mixup:
+            correct += (outputs.argmax(1) == labels).sum().item()
+        else:
+            correct += (outputs.argmax(1) == labels).sum().item()
+        total += labels.size(0)
 
     return total_loss / len(loader), correct / total
 
@@ -278,16 +384,20 @@ def evaluate(model, loader, criterion):
     return total_loss / len(loader), correct / total
 
 
-def train(model, train_loader, val_loader, criterion, optimizer, scheduler, epochs):
+def train(model, train_loader, val_loader, criterion, optimizer, scheduler, epochs, use_amp=True):
+    """训练函数，支持 AMP、EarlyStopping"""
     history = {"train_loss": [], "val_loss": [], "train_acc": [], "val_acc": []}
     best_val_acc   = 0.0
     best_val_loss  = float("inf")
     best_weights   = None
+    early_stopping = EarlyStopping(patience=15, mode='max')  # 监控验证准确率
+
+    # AMP Scaler
+    scaler = torch.cuda.amp.GradScaler() if use_amp and DEVICE.type == 'cuda' else None
 
     for epoch in range(1, epochs + 1):
-        tr_loss, tr_acc = train_one_epoch(model, train_loader, criterion, optimizer)
+        tr_loss, tr_acc = train_one_epoch(model, train_loader, criterion, optimizer, scheduler, scaler)
         va_loss, va_acc = evaluate(model, val_loader, criterion)
-        scheduler.step()  # 余弦退火调度器，无需传递 loss
 
         history["train_loss"].append(tr_loss)
         history["val_loss"].append(va_loss)
@@ -304,6 +414,11 @@ def train(model, train_loader, val_loader, criterion, optimizer, scheduler, epoc
               f"Train Loss: {tr_loss:.4f}  Acc: {tr_acc*100:.2f}% | "
               f"Val   Loss: {va_loss:.4f}  Acc: {va_acc*100:.2f}%"
               + (" ← best" if va_acc == best_val_acc else ""))
+
+        # Early Stopping
+        if early_stopping(va_acc):
+            print(f"\n[Early Stopping] 验证准确率连续 {early_stopping.patience} 个 epoch 未提升，停止训练")
+            break
 
     print(f"\n[Info] 最佳验证准确率: {best_val_acc*100:.2f}%")
     return history, best_weights
@@ -447,11 +562,15 @@ def main():
     test_loader  = DataLoader(test_ds,  batch_size=BATCH_SIZE, shuffle=False, num_workers=2, pin_memory=False)
 
     # ── 模型 / 损失 / 优化器 ──────────────────
-    model     = resnet26(num_classes=NUM_CLASSES, dropout=0.15).to(DEVICE)
+    model     = build_resnet18(num_classes=NUM_CLASSES, pretrained=True).to(DEVICE)
     criterion = nn.CrossEntropyLoss(label_smoothing=0.1)  # 添加 Label Smoothing
     optimizer = optim.AdamW(model.parameters(), lr=LR, weight_decay=WEIGHT_DECAY)
-    scheduler = optim.lr_scheduler.CosineAnnealingLR(     # 余弦退火调度器
-        optimizer, T_max=EPOCHS, eta_min=1e-6
+
+    # OneCycleLR 调度器（需要知道总步数）
+    steps_per_epoch = len(train_loader)
+    scheduler = optim.lr_scheduler.OneCycleLR(
+        optimizer, max_lr=LR * 10, epochs=EPOCHS, steps_per_epoch=steps_per_epoch,
+        pct_start=0.1, anneal_strategy='cos', final_div_factor=10
     )
 
     # 打印模型参数量
@@ -482,19 +601,29 @@ def main():
 
     # ── 用最佳权重在测试集评估 ────────────────
     model.load_state_dict(best_weights)
-    y_true, y_pred = get_predictions(model, test_loader)
 
+    # 普通预测
+    y_true, y_pred = get_predictions(model, test_loader)
     test_acc = (y_true == y_pred).mean()
-    print(f"\n[Result] 测试集准确率: {test_acc*100:.2f}%")
+    print(f"\n[Result] 测试集准确率（普通）: {test_acc*100:.2f}%")
+
+    # TTA 预测（5次增强）
+    print("[Info] 正在进行 TTA 预测...")
+    y_true_tta, y_pred_tta = tta_predict(model, test_ds, DEVICE, n_augmentations=5)
+    test_acc_tta = (y_true_tta == y_pred_tta).mean()
+    print(f"[Result] 测试集准确率（TTA）: {test_acc_tta*100:.2f}%")
+
+    # 使用 TTA 结果作为最终结果
+    y_true_final, y_pred_final = y_true_tta, y_pred_tta
     print("\n分类报告（每类精确率/召回率/F1）:")
     print(classification_report(
-        y_true, y_pred,
+        y_true_final, y_pred_final,
         target_names=[str(idx_to_label[i]) for i in range(NUM_CLASSES)]
     ))
 
     # ── 绘制混淆矩阵 ──────────────────────────
     cm_path = os.path.join(SAVE_DIR, "confusion_matrix.png")
-    plot_confusion_matrix(y_true, y_pred, idx_to_label, cm_path)
+    plot_confusion_matrix(y_true_final, y_pred_final, idx_to_label, cm_path)
     show_image(cm_path, "Confusion Matrix")
 
     # ── 展示测试集预测示例 ──────────────────────────
